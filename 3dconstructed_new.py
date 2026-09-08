@@ -4574,6 +4574,120 @@ def _snap_offbody_to_surface(
     return out
 
 
+def _soft_surface_conform(
+    pts: np.ndarray,
+    ref_voxel_m: float = 1.5e-3,
+    radius_m: float = 4.0e-3,
+    min_off_m: float = 0.05e-3,
+    transition_m: float = 0.25e-3,
+    max_shift_m: float = 1.5e-3,
+    density_pct: float = 50.0,
+    mad_k: float = 2.5,
+    inlier_floor_m: float = 0.15e-3,
+) -> np.ndarray:
+    """Project elevated points toward a robust inlier reference with a linear-ramp weight.
+
+    Dense ridges can contaminate a centroid voxel reference (residual ~0, ramp
+    never fires). This pass:
+      1. Builds a density-filtered, per-voxel *median* reference.
+      2. Trims outliers by MAD of signed residuals and rebuilds the reference
+         from inliers only, so a dense lifted cluster is no longer in the sheet.
+      3. Applies a linear ramp (0 at min_off_m, 1 at min_off_m+transition_m)
+         only for points ABOVE the surface. Dimples (r < 0) stay untouched.
+
+    Move-only — nothing deleted.
+    """
+    from scipy.spatial import cKDTree
+
+    def _median_voxel_ref(cloud: np.ndarray) -> np.ndarray:
+        if cloud.shape[0] < 8:
+            return cloud
+        keys = np.floor(cloud / ref_voxel_m).astype(np.int64)
+        _, inv = np.unique(keys, axis=0, return_inverse=True)
+        n_vox = int(inv.max()) + 1
+        ref_pts = np.empty((n_vox, 3), dtype=np.float64)
+        for v in range(n_vox):
+            ref_pts[v] = np.median(cloud[inv == v], axis=0)
+        return ref_pts
+
+    def _orient_outward(ref_pts: np.ndarray, nrms: np.ndarray) -> np.ndarray:
+        centroid = ref_pts.mean(axis=0)
+        flip = ((ref_pts - centroid) * nrms).sum(axis=1) < 0.0
+        nrms = nrms.copy()
+        nrms[flip] *= -1.0
+        return nrms
+
+    def _signed_resid(cloud: np.ndarray, ref_pts: np.ndarray, nrms: np.ndarray):
+        tree = cKDTree(ref_pts)
+        dd, ii = tree.query(cloud, k=1, workers=-1)
+        nrm = nrms[ii]
+        ln = np.linalg.norm(nrm, axis=1, keepdims=True)
+        valid = (dd <= radius_m) & (ln[:, 0] > 1e-12)
+        nrm = nrm / np.maximum(ln, 1e-12)
+        r = ((cloud - ref_pts[ii]) * nrm).sum(axis=1)
+        r[~valid] = np.nan
+        return r, nrm, valid
+
+    n0 = int(pts.shape[0])
+    if n0 < 16:
+        return pts
+
+    k_dens = min(20, n0 - 1)
+    dens_tree = cKDTree(pts)
+    dens_dd, _ = dens_tree.query(pts, k=k_dens + 1, workers=-1)
+    density = np.sum(dens_dd[:, 1:] <= radius_m, axis=1)
+    thresh = float(np.percentile(density, density_pct))
+    dense_pts = pts[density >= thresh]
+    if dense_pts.shape[0] < 8:
+        dense_pts = pts
+
+    ref = _median_voxel_ref(dense_pts)
+    if ref.shape[0] < 8:
+        return pts
+    ref_normals = _orient_outward(ref, _estimate_cloud_normals(ref, radius_m=radius_m))
+
+    r0, _, valid0 = _signed_resid(pts, ref, ref_normals)
+    finite = valid0 & np.isfinite(r0)
+    n_fin = int(finite.sum())
+    if n_fin >= 8:
+        r_ok = r0[finite]
+        med = float(np.median(r_ok))
+        mad = float(np.median(np.abs(r_ok - med)))
+        cap = max(inlier_floor_m, mad_k * max(mad, 1e-12))
+        inliers = finite & (np.abs(r0) <= cap)
+        if int(inliers.sum()) >= 8:
+            ref2 = _median_voxel_ref(pts[inliers])
+            if ref2.shape[0] >= 8:
+                ref = ref2
+                ref_normals = _orient_outward(
+                    ref, _estimate_cloud_normals(ref, radius_m=radius_m))
+                LOG.info(
+                    "Soft-surface conform: inlier rebuild %d / %d pts "
+                    "(MAD cap %.2f mm)",
+                    int(inliers.sum()), n0, cap * 1e3)
+
+    r, nrm, valid = _signed_resid(pts, ref, ref_normals)
+    out = pts.copy()
+    n_moved = 0
+    for i in range(n0):
+        if not valid[i]:
+            continue
+        ri = float(r[i])
+        if ri < min_off_m or ri > max_shift_m:
+            continue
+        weight = min(1.0, (ri - min_off_m) / max(1e-12, transition_m))
+        if weight < 1e-6:
+            continue
+        out[i] = pts[i] - nrm[i] * ri * weight
+        n_moved += 1
+
+    LOG.info("Soft-surface conform: moved %d / %d pts (ramp %.2f–%.2f mm)",
+             n_moved, n0, min_off_m * 1e3, (min_off_m + transition_m) * 1e3)
+    if n_moved:
+        out = _merge_near_duplicates(out, voxel_m=0.15e-3)
+    return out
+
+
 def _global_ref_conform(
     pts: np.ndarray,
     ref_voxel_m: float = 0.5e-3,
@@ -4900,6 +5014,10 @@ def stitch_overlap_blend(
     # body_voxel_m=0.3 mm: at this fine scale the visual gap between the bottom blob and the stone
     # body spans multiple empty voxel cells, making the blob a separate component that can be snapped.
     model = _snap_offbody_to_surface(model, body_voxel_m=0.3e-3)
+    # Soft-blend pass: smooths any remaining elevated ridges with a linear-ramp weight so the
+    # boundary of a lifted cluster fades smoothly into the surrounding correct surface rather
+    # than stepping abruptly down.  Runs last so it sees the clean post-snap cloud.
+    model = _soft_surface_conform(model)
 
     pcd = make_pcd(model)
     if len(model):
