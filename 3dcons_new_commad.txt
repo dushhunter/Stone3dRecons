@@ -1,0 +1,1 @@
+3dcons_new.py --depth_dir test_24_stone_01/npy --fx 3890.40 --fy 3890.40 --cx 512 --cy 288 --output_dir test_24_stone_01/recon_out_new
